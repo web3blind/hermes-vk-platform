@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hermes-ref: [main, v2026.9.14]
+        hermes-ref: [main, v1.0.7, v2026.9.14]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4

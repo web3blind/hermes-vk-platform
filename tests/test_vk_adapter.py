@@ -61,11 +61,15 @@ from plugins.platforms.vk.setup_helper import import_project_lanes_to_vk
 
 # Hermes September decomposition moved waiter implementation, not queue ownership.
 try:
-    from tools.approval_gateway_wait import _ApprovalEntry, _await_gateway_decision
-    from tools import approval_context as _wait_context
+    from approval.gateway_wait import _ApprovalEntry, _await_gateway_decision
+    from approval import context as _wait_context
 except ImportError:
-    from tools.approval import _ApprovalEntry, _await_gateway_decision
-    from tools import approval as _wait_context
+    try:
+        from tools.approval_gateway_wait import _ApprovalEntry, _await_gateway_decision
+        from tools import approval_context as _wait_context
+    except ImportError:
+        from tools.approval import _ApprovalEntry, _await_gateway_decision
+        from tools import approval as _wait_context
 
 
 @pytest.fixture(autouse=True)

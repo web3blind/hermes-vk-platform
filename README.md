@@ -13,6 +13,7 @@ This plugin lets Hermes receive messages from VK community messages via **VK Gro
 - TTL dedupe for repeated Long Poll `message_new` events after reconnect.
 - Optional cron/home-channel delivery through `VK_HOME_CHANNEL`.
 - Message editing for Hermes tool-progress bubbles through `messages.edit`.
+- Native run-scoped status notices (including compression heartbeats) update one bubble per chat/project lane/key instead of appending repeated notifications.
 - Inbound media handling for photos, documents, voice messages, audio, video messages, and direct video files with bounded downloads.
 - Outbound media upload for image files, documents, voice files, and videos.
 - Local photo uploads are paced and retry transient failures up to three times; text chunks
@@ -25,6 +26,30 @@ This plugin lets Hermes receive messages from VK community messages via **VK Gro
 - Inbound stickers arrive as native images: inline `photo`/`images` sizes when present, VK's static sticker CDN otherwise. Animated stickers deliver as their first frame.
 - Inbound attachment downloads retry once on transient CDN drops ("Remote end closed connection") before falling back to the raw URL.
 - No mandatory third-party Python dependency; the adapter uses Python stdlib for VK HTTP calls.
+
+## Changes in 0.2.12
+
+- Implement Hermes' native `send_or_update_status` callback (used by Hermes 1.0.7
+  for compression progress). The first callback sends a status; subsequent changed
+  text edits that message, and identical text does not call VK again. Ordinary
+  replies and final answers still use normal delivery; compression notices remain
+  enabled. Hosts without this native callback keep their existing behavior.
+- Ownership is per adapter, chat, project lane (`metadata.thread_id`), and opaque
+  run/event status key supplied by Hermes. Metadata and project reply anchoring
+  pass through the existing send/edit paths. Both conversation and plain message
+  IDs are supported; simultaneous first callbacks share one lock.
+- Status delivery fails closed: any failed or cancelled send/edit suppresses
+  further updates for that cached key, rather than appending a replacement that
+  could duplicate an accepted message. A successful send without an editable ID
+  is also not repeated. The original status may therefore remain stale (including
+  after deletion or loss of edit permission); a new turn's key starts fresh.
+  The existing initial-send retry remains bounded and reuses the same VK
+  `random_id`. No VK error-code classification is added for status recovery.
+- Ownership is in-memory: the latest 128 keys are retained FIFO, including failed
+  receipts. Evicted in-flight operations keep their original lock until all
+  callers finish and cannot reinsert stale cache entries. After eviction and all
+  callers finishing, or adapter restart, an old key is no longer remembered;
+  callers must supply turn-scoped keys rather than replay old runs indefinitely.
 
 ## Changes in 0.2.11
 

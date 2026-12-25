@@ -29,6 +29,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import weakref
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -936,14 +937,27 @@ def _markdown_to_vk_plain_text(content: str) -> str:
     return text.strip()
 
 
+class _VKStatus:
+    """One ownership record, retained weakly while evicted callers finish."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.result: SendResult | None = None
+        self.message_id: str | None = None
+        self.content: str | None = None
+
+
 class VKAdapter(BasePlatformAdapter):
     """VK community messages adapter backed by Group Long Poll."""
 
     enforces_own_access_policy = True
+    _STATUS_CACHE_MAX = 128
 
     def __init__(self, config, **_: Any) -> None:
         super().__init__(config=config, platform=Platform("vk"))
         self._photo_upload_pacing = weakref.WeakKeyDictionary()
+        self._status_cache: OrderedDict[tuple[str, str, str], _VKStatus] = OrderedDict()
+        self._status_owners: weakref.WeakValueDictionary[tuple[str, str, str], _VKStatus] = weakref.WeakValueDictionary()
         extra = getattr(config, "extra", {}) or {}
 
         self.token = _getenv("VK_GROUP_TOKEN") or getattr(config, "token", None) or extra.get("group_token", "")
@@ -1138,6 +1152,8 @@ class VKAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._intake_closing = True
+        self._status_cache.clear()
+        # Do not clear weak owners: in-flight/waiting callers still share their lock.
         for task in (self._poll_task, self._fallback_poll_task):
             if task and not task.done():
                 task.cancel()
@@ -4229,6 +4245,52 @@ class VKAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
             return SendResult(success=False, error=_redact_token(str(exc)), retryable=True)
+
+    async def send_or_update_status(
+        self,
+        chat_id: str,
+        status_key: str,
+        content: str,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Coalesce native run-scoped notices without changing ordinary sends.
+
+        Fail closed after an uncertain send/edit, including cancellation: another
+        heartbeat must not append a replacement for a message VK may have accepted.
+        """
+        if self._intake_closing:
+            return SendResult(success=False, error="VK adapter is closing")
+        thread_id = (metadata or {}).get("thread_id")
+        key = (str(chat_id), str(thread_id or ""), str(status_key))
+        state = self._status_owners.get(key)
+        if state is None:
+            state = _VKStatus()
+            self._status_owners[key] = state
+            self._status_cache[key] = state
+            if len(self._status_cache) > self._STATUS_CACHE_MAX:
+                self._status_cache.popitem(last=False)
+        # A caller holds the entire record strongly through waits and I/O. FIFO
+        # eviction cannot replace its lock, and completion never reinserts it.
+        async with state.lock:
+            if self._intake_closing:
+                return SendResult(success=False, error="VK adapter is closing")
+            previous = state.result
+            if previous is not None:
+                if not previous.success or not state.message_id or state.content == content:
+                    return previous
+            state.result = SendResult(success=False, error="VK status delivery uncertain; replacement suppressed")
+            if previous is None:
+                result = await self.send(chat_id, content, metadata=metadata)
+            else:
+                result = await self.edit_message(chat_id, str(state.message_id), content, metadata=metadata)
+            state.result = result
+            if result.success:
+                state.content = content
+                message_id = str(result.message_id or "")
+                if message_id not in {"", "0", "__no_edit__"}:
+                    state.message_id = message_id
+            return result
 
     async def send(
         self,
